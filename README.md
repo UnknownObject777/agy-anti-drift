@@ -193,11 +193,12 @@ Override thresholds and runtime modes with environment variables:
 | `AGY_DRIFT_HARD_REPEATS` | `4` | Identical `(tool, args_hash)` calls in last 6 calls before hard deny |
 | `AGY_DRIFT_HARD_PINGPONG` | `6` | Alternating A-B calls before hard deny |
 
-Inspect or clear session state manually with the built-in CLI subcommands:
+Inspect or clear session state, or summarize the existing telemetry locally with the built-in CLI subcommands:
 
 ```bash
 python3 scripts/watchdog.py status [--conv <conversation_id>]
 python3 scripts/watchdog.py reset [--conv <conversation_id>]
+python3 scripts/watchdog.py report [--json] [--since-hours <hours>] [--mode shadow|enforce] [--conv <conversation_id>]
 ```
 
 ## Quick start

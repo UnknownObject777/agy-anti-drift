@@ -9,6 +9,7 @@ Hook subcommands (strict camelCase protojson on stdout, always exit 0):
 CLI helper subcommands:
   - status [--conv <id>]
   - reset [--conv <id>]
+  - report [--json] [--since-hours <hours>] [--mode <shadow|enforce>] [--conv <id>]
 """
 
 import json
@@ -19,7 +20,7 @@ import time
 # Fast path: exit immediately when watchdog is explicitly disabled.
 if (
     len(sys.argv) > 1
-    and sys.argv[1].strip().lower() not in {"status", "reset"}
+    and sys.argv[1].strip().lower() not in {"status", "reset", "report"}
     and os.environ.get("AGY_ANTI_DRIFT_OFF", "").strip().lower() in {"1", "true", "yes"}
 ):
     sys.stdout.write("{}\n")
@@ -871,6 +872,153 @@ def cmd_reset(argv, state_dir):
     return {"reset": True, "removed": removed}
 
 
+
+def cmd_report(argv, state_dir, now):
+    """Summarize the existing ledger without modifying state or recording data."""
+    import argparse
+    import html
+    import math
+    import statistics
+    from collections import Counter
+
+    parser = argparse.ArgumentParser(prog="watchdog.py report", exit_on_error=False)
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--since-hours", type=float)
+    parser.add_argument("--mode", choices=("shadow", "enforce"))
+    parser.add_argument("--conv")
+    try:
+        args = parser.parse_args(argv)
+    except (argparse.ArgumentError, SystemExit):
+        return 0
+    if args.since_hours is not None and (
+        not math.isfinite(args.since_hours) or args.since_hours < 0
+    ):
+        sys.stderr.write("--since-hours must be a finite, non-negative number\n")
+        return 0
+
+    modes = ("shadow", "enforce")
+    events = ("soft_trip", "hard_block", "reset_on_visible")
+    trips = events[:2]
+    by_mode = {
+        mode: dict.fromkeys((*events, "total", "sessions_seen"), 0) for mode in modes
+    }
+    by_event = Counter()
+    by_reason = Counter()
+    by_tool = Counter()
+    sessions = {mode: set() for mode in modes}
+    silent_samples = []
+    tool_samples = []
+    skipped = 0
+    cutoff = None if args.since_hours is None else now - args.since_hours * 3600
+
+    def label(value):
+        # Keep local report labels single-line; never reproduce control characters.
+        return " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", value).split()) or "(none)"
+
+    def finite_number(value):
+        return (
+            isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value)
+        )
+
+    try:
+        with open(telemetry_path(state_dir), "rb") as fh:
+            for raw in fh:
+                if not raw.strip():
+                    continue
+                try:
+                    row = json.loads(raw.decode("utf-8"))
+                    if not isinstance(row, dict):
+                        raise ValueError("expected an object")
+                    ts, event, mode, conv = (row.get(k) for k in (
+                        "ts", "event", "mode", "conversation_id",
+                    ))
+                    reason, tool = (row.get(k) for k in ("reason", "tool"))
+                    silent, count = (row.get(k) for k in ("silent_sec", "tool_count"))
+                    if (
+                        not finite_number(ts) or event not in events or mode not in modes
+                        or not isinstance(conv, str) or not conv
+                        or not isinstance(reason, str) or not isinstance(tool, str)
+                        or not finite_number(silent) or silent < 0
+                        or type(count) is not int or count < 0
+                    ):
+                        raise ValueError("invalid telemetry fields")
+                except (ValueError, UnicodeError, OverflowError):
+                    skipped += 1
+                    continue
+
+                if cutoff is not None and ts < cutoff:
+                    continue
+                if args.mode is not None and mode != args.mode:
+                    continue
+                if args.conv is not None and conv != args.conv:
+                    continue
+
+                by_mode[mode][event] += 1
+                by_mode[mode]["total"] += 1
+                sessions[mode].add(conv)
+                by_event[event] += 1
+                by_reason[label(reason)] += 1
+                by_tool[label(tool)] += 1
+                if event in trips:
+                    silent_samples.append(silent)
+                    tool_samples.append(count)
+    except OSError:
+        # Missing or unreadable ledgers are valid empty (or partial) reports.
+        pass
+
+    for mode in modes:
+        by_mode[mode]["sessions_seen"] = len(sessions[mode])
+    report = {
+        "state_dir": state_dir,
+        "total_events": sum(by_event.values()),
+        "skipped_malformed_lines": skipped,
+        "sessions_seen": len(set().union(*sessions.values())),
+        "by_mode": by_mode,
+        "by_event": dict(by_event),
+        "by_reason": dict(by_reason),
+        "by_tool": dict(by_tool),
+        "trip_metrics": {
+            "median_silent_sec": statistics.median(silent_samples) if silent_samples else None,
+            "max_silent_sec": max(silent_samples, default=None),
+            "median_tool_count": statistics.median(tool_samples) if tool_samples else None,
+            "max_tool_count": max(tool_samples, default=None),
+        },
+    }
+    if args.json:
+        sys.stdout.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+        return 0
+
+    def markdown_label(value):
+        return html.escape(label(value)).replace("|", r"\|").replace("`", r"\`")
+
+    lines = [
+        "# Watchdog telemetry report",
+        "",
+        f"Events: {report['total_events']} | Sessions: {report['sessions_seen']} | "
+        f"Malformed lines skipped: {skipped}",
+        "",
+        "| Mode | Soft trips | Hard blocks | Visible resets | Total | Sessions |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for mode in modes:
+        values = by_mode[mode]
+        lines.append(
+            f"| {mode} | {values['soft_trip']} | {values['hard_block']} | "
+            f"{values['reset_on_visible']} | {values['total']} | {values['sessions_seen']} |"
+        )
+    for heading, counts in (("Reasons", by_reason), ("Tools", by_tool)):
+        lines.extend(("", f"## {heading}", "", "| Name | Events |", "| --- | ---: |"))
+        for name, count in sorted(counts.items(), key=lambda item: (-item[1], item[0])):
+            lines.append(f"| {markdown_label(name)} | {count} |")
+        if not counts:
+            lines.append("| (none) | 0 |")
+    lines.extend(("", "## Trip metrics", "", "| Metric | Value |", "| --- | ---: |"))
+    for name, value in report["trip_metrics"].items():
+        lines.append(f"| {name} | {value if value is not None else 'n/a'} |")
+    sys.stdout.write("\n".join(lines) + "\n")
+    return 0
+
 def _read_stdin_json():
     raw = sys.stdin.read()
     if not raw or not raw.strip():
@@ -894,6 +1042,9 @@ def main():
             result = cmd_reset(sys.argv[2:], state_dir)
             sys.stdout.write(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
             return 0
+
+        if subcmd == "report":
+            return cmd_report(sys.argv[2:], state_dir, now)
 
         if is_disabled():
             sys.stdout.write("{}\n")

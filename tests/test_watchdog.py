@@ -892,6 +892,91 @@ class TestModesAndCliHelpers(WatchdogTestBase):
         self.assertNotEqual(after_reset.get("decision"), "deny")
 
 
+    def _report(self, *args, env_extra=None):
+        proc = subprocess.run(
+            [sys.executable, str(WATCHDOG_SCRIPT), "report", *args],
+            capture_output=True, text=True, env=self.base_env(env_extra), timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout
+
+    def _report_ledger(self):
+        now = time.time()
+        events = [
+            dict(ts=now - 10, event="soft_trip", mode="shadow", conversation_id="sample-a",
+                 reason="progress check", tool="sample_tool", tool_count=8, silent_sec=90),
+            dict(ts=now - 5, event="hard_block", mode="enforce", conversation_id="sample-b",
+                 reason="repeated error", tool="sample_tool", tool_count=4, silent_sec=30),
+            dict(ts=now - 2, event="reset_on_visible", mode="shadow", conversation_id="sample-a",
+                 reason="visible text", tool="", tool_count=99, silent_sec=999),
+            dict(ts=now - 7200, event="soft_trip", mode="shadow", conversation_id="sample-c",
+                 reason="progress   check", tool="sample_other", tool_count=12, silent_sec=150),
+        ]
+        ledger = self.state_dir / "watchdog_telemetry.jsonl"
+        ledger.write_text(
+            "\n".join(json.dumps(e) for e in events) + "\n{malformed\n[]\n", encoding="utf-8",
+        )
+        return ledger
+
+    def test_cli_report_json_aggregates_and_excludes_reset_metrics(self):
+        ledger = self._report_ledger()
+        before = ledger.read_bytes()
+        report = json.loads(self._report("--json"))
+        self.assertEqual(report["total_events"], 4)
+        self.assertEqual(report["skipped_malformed_lines"], 2)
+        self.assertEqual(report["sessions_seen"], 3)
+        self.assertEqual(report["by_mode"]["shadow"], {
+            "soft_trip": 2, "hard_block": 0, "reset_on_visible": 1,
+            "total": 3, "sessions_seen": 2,
+        })
+        self.assertEqual(report["by_mode"]["enforce"]["hard_block"], 1)
+        self.assertEqual(report["by_event"]["soft_trip"], 2)
+        self.assertEqual(report["by_reason"]["progress check"], 2)
+        self.assertEqual(report["by_tool"]["sample_tool"], 2)
+        self.assertEqual(report["trip_metrics"], {
+            "median_silent_sec": 90, "max_silent_sec": 150,
+            "median_tool_count": 8, "max_tool_count": 12,
+        })
+        self.assertEqual(ledger.read_bytes(), before)
+        self.assertFalse((self.state_dir / "sessions").exists())
+
+    def test_cli_report_filters_and_markdown(self):
+        self._report_ledger()
+        report = json.loads(self._report("--json", "--since-hours", "1",
+                                         "--mode", "shadow", "--conv", "sample-a"))
+        self.assertEqual(report["total_events"], 2)
+        self.assertEqual(report["skipped_malformed_lines"], 2)
+        self.assertEqual(report["sessions_seen"], 1)
+        self.assertEqual(report["by_mode"]["enforce"]["total"], 0)
+        self.assertEqual(report["trip_metrics"]["median_silent_sec"], 90)
+        recent = json.loads(self._report("--json", "--since-hours=1"))
+        self.assertEqual(recent["total_events"], 3)
+        markdown = self._report()
+        for label in ("shadow", "enforce", "progress check", "sample_tool", "median"):
+            self.assertIn(label, markdown.lower())
+        self.assertNotIn("sample-a", markdown)
+
+    def test_cli_report_missing_empty_or_unreadable_ledger_and_disabled_hooks(self):
+        def assert_empty():
+            report = json.loads(self._report(
+                "--json", env_extra={"AGY_ANTI_DRIFT_OFF": "1"},
+            ))
+            self.assertEqual(report["total_events"], 0)
+            self.assertEqual(report["sessions_seen"], 0)
+            self.assertIsNone(report["trip_metrics"]["median_tool_count"])
+        assert_empty()
+        ledger = self.state_dir / "watchdog_telemetry.jsonl"
+        ledger.touch()
+        assert_empty()
+        ledger.unlink()
+        ledger.mkdir()  # Opening a directory as a ledger is a read failure.
+        assert_empty()
+        ledger.rmdir()
+        self._report_ledger()
+        report = json.loads(self._report("--json", env_extra={"AGY_ANTI_DRIFT_OFF": "1"}))
+        self.assertEqual(report["total_events"], 4)
+
+
 class TestStatusline(WatchdogTestBase):
     """Tests for scripts/statusline.py with synthetic cli-*.log and stdin JSON."""
 
