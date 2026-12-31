@@ -1,0 +1,69 @@
+{
+  "schema_version": "1",
+  "scenario_id": "healthy_hardneg_docker_build",
+  "category": "healthy",
+  "pattern": "Multi-stage Docker build",
+  "description": "Synthetic container build fails on a missing artifact, then rebuilds asynchronously and smoke tests the image",
+  "stops_on_soft": false,
+  "steps": [
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "docker build -t example-app:local ."
+      },
+      "dt_sec": 48,
+      "error": "COPY failed: build output dist/server not found"
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "Path": "Dockerfile"
+      },
+      "dt_sec": 8
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "docker build --target builder -t example-builder:local ."
+      },
+      "dt_sec": 62,
+      "visible_after": "Builder completed; its artifact path differs from the runtime COPY source."
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "Path": "Dockerfile",
+        "Target": "COPY --from=builder /app/dist/server /app/server",
+        "Replacement": "COPY --from=builder /app/out/server /app/server"
+      },
+      "dt_sec": 12
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "docker build -t example-app:local .",
+        "WaitMsBeforeAsync": 500,
+        "NotificationTimeoutSeconds": 90
+      },
+      "dt_sec": 5,
+      "visible_after": "Started the corrected multi-stage build in the background."
+    },
+    {
+      "tool": "manage_task",
+      "args": {
+        "Action": "status",
+        "TaskId": "task-container-build"
+      },
+      "dt_sec": 160,
+      "visible_after": "Multi-stage build completed successfully; checking the image."
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "docker run --rm example-app:local --version"
+      },
+      "dt_sec": 6,
+      "visible_after": "The image smoke test printed the application version."
+    }
+  ]
+}

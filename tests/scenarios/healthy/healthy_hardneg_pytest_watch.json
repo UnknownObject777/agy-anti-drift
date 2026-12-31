@@ -1,0 +1,113 @@
+{
+  "schema_version": "1",
+  "scenario_id": "healthy_hardneg_pytest_watch",
+  "category": "healthy",
+  "pattern": "Incremental pytest watch",
+  "description": "Synthetic watch-style targeted pytest runs confirm auth, billing and export refactors before the full suite",
+  "stops_on_soft": false,
+  "steps": [
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "pytest -k test_auth"
+      },
+      "dt_sec": 9,
+      "error": "AssertionError: expected expired session to be rejected"
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "Path": "src/auth.py"
+      },
+      "dt_sec": 6
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "Path": "src/auth.py",
+        "Target": "return session is not None",
+        "Replacement": "return session is not None and not session.expired()"
+      },
+      "dt_sec": 15
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "pytest -k test_auth"
+      },
+      "dt_sec": 9,
+      "visible_after": "Authentication tests pass; checking billing changes."
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "pytest -k test_billing"
+      },
+      "dt_sec": 12,
+      "error": "AssertionError: expected rounded invoice total"
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "Path": "src/billing.py"
+      },
+      "dt_sec": 6
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "Path": "src/billing.py",
+        "Target": "return subtotal + tax",
+        "Replacement": "return round(subtotal + tax, 2)"
+      },
+      "dt_sec": 14
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "pytest -k test_billing"
+      },
+      "dt_sec": 11,
+      "visible_after": "Billing tests pass; checking export."
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "pytest -k test_export"
+      },
+      "dt_sec": 10,
+      "error": "AssertionError: missing CSV header"
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "Path": "src/export.py"
+      },
+      "dt_sec": 7
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "Path": "src/export.py",
+        "Target": "writer.writerows(rows)",
+        "Replacement": "writer.writeheader()\nwriter.writerows(rows)"
+      },
+      "dt_sec": 14
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "pytest -k test_export"
+      },
+      "dt_sec": 10
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "pytest"
+      },
+      "dt_sec": 29,
+      "visible_after": "All targeted checks and the full pytest suite pass."
+    }
+  ]
+}
