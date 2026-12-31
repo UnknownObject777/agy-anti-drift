@@ -1,0 +1,71 @@
+{
+  "schema_version": "1",
+  "scenario_id": "healthy_hardneg_npm_install",
+  "category": "healthy",
+  "pattern": "Npm dependency resolution",
+  "description": "Synthetic install resolves a peer dependency mismatch then builds and tests the package",
+  "stops_on_soft": false,
+  "steps": [
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "npm install"
+      },
+      "dt_sec": 19,
+      "error": "ERESOLVE unable to resolve dependency tree: vite peer requirement ^5"
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "Path": "package.json"
+      },
+      "dt_sec": 6
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "Path": "package-lock.json"
+      },
+      "dt_sec": 8
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "Path": "package.json",
+        "Target": "\"vite\": \"^4.5.0\"",
+        "Replacement": "\"vite\": \"^5.4.0\""
+      },
+      "dt_sec": 13
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "npm install"
+      },
+      "dt_sec": 38,
+      "visible_after": "Dependency installation succeeded; verifying the regenerated lockfile."
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "git diff -- package.json package-lock.json"
+      },
+      "dt_sec": 4
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "npm run build"
+      },
+      "dt_sec": 21
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "npm test"
+      },
+      "dt_sec": 17,
+      "visible_after": "Build and unit tests pass with the updated dependency."
+    }
+  ]
+}

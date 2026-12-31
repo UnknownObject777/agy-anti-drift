@@ -1,0 +1,148 @@
+{
+  "schema_version": "1",
+  "scenario_id": "healthy_hardneg_git_rebase",
+  "category": "healthy",
+  "pattern": "Multi-commit Git rebase",
+  "description": "Synthetic rebase resolves separate conflicts across three commits while preserving changes",
+  "stops_on_soft": false,
+  "steps": [
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "git rebase main"
+      },
+      "dt_sec": 8,
+      "error": "CONFLICT (content): Merge conflict in src/catalog.py"
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "git status --short"
+      },
+      "dt_sec": 2
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "Path": "src/catalog.py"
+      },
+      "dt_sec": 5
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "Path": "src/catalog.py",
+        "Target": "<<<<<<< HEAD\nitems = load_catalog()\n=======\nitems = load_catalog(active=True)\n>>>>>>> feature",
+        "Replacement": "items = load_catalog(active=True)"
+      },
+      "dt_sec": 22
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "git add src/catalog.py"
+      },
+      "dt_sec": 3
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "git rebase --continue"
+      },
+      "dt_sec": 7,
+      "error": "CONFLICT (content): Merge conflict in src/routes.py",
+      "visible_after": "Resolved catalog conflict; the next commit conflicts in routing."
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "git status --short"
+      },
+      "dt_sec": 2
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "Path": "src/routes.py"
+      },
+      "dt_sec": 7
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "Path": "src/routes.py",
+        "Target": "<<<<<<< HEAD\nroute = '/items'\n=======\nroute = '/catalog'\n>>>>>>> feature",
+        "Replacement": "route = '/catalog'"
+      },
+      "dt_sec": 15
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "git add src/routes.py"
+      },
+      "dt_sec": 3
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "git rebase --continue"
+      },
+      "dt_sec": 7,
+      "error": "CONFLICT (content): Merge conflict in tests/test_routes.py",
+      "visible_after": "Routing conflict resolved; validating the final commit's test changes."
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "git status --short"
+      },
+      "dt_sec": 2
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "Path": "tests/test_routes.py"
+      },
+      "dt_sec": 7
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "Path": "tests/test_routes.py",
+        "Target": "<<<<<<< HEAD\nassert response.status_code == 200\n=======\nassert response.json()['items'] == []\n>>>>>>> feature",
+        "Replacement": "assert response.status_code == 200\nassert response.json()['items'] == []"
+      },
+      "dt_sec": 17
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "git add tests/test_routes.py"
+      },
+      "dt_sec": 3
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "git rebase --continue"
+      },
+      "dt_sec": 7
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "git status --short"
+      },
+      "dt_sec": 2
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "pytest tests/test_routes.py"
+      },
+      "dt_sec": 11,
+      "visible_after": "Rebase completed; worktree is clean and route tests pass."
+    }
+  ]
+}

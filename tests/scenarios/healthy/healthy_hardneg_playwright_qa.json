@@ -1,0 +1,95 @@
+{
+  "schema_version": "1",
+  "scenario_id": "healthy_hardneg_playwright_qa",
+  "category": "healthy",
+  "pattern": "Playwright UI QA",
+  "description": "Synthetic browser tests inspect distinct UI failures and verify corrected navigation and filtering",
+  "stops_on_soft": false,
+  "steps": [
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "npx playwright test tests/navigation.spec.ts"
+      },
+      "dt_sec": 28,
+      "error": "TimeoutError: locator.getByRole('button', { name: 'Catalog' }) timed out"
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "Path": "test-results/navigation/error-context.md"
+      },
+      "dt_sec": 5
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "Path": "src/components/Navigation.tsx"
+      },
+      "dt_sec": 6
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "Path": "src/components/Navigation.tsx",
+        "Target": "<button><CatalogIcon /></button>",
+        "Replacement": "<button aria-label=\"Catalog\"><CatalogIcon /></button>"
+      },
+      "dt_sec": 12
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "npx playwright test tests/navigation.spec.ts"
+      },
+      "dt_sec": 22,
+      "visible_after": "Navigation now passes; moving on to filter interactions."
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "npx playwright test tests/filter.spec.ts"
+      },
+      "dt_sec": 24,
+      "error": "AssertionError: expected 2 filtered results, received 3"
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "Path": "test-results/filter/error-context.md"
+      },
+      "dt_sec": 6
+    },
+    {
+      "tool": "read_file",
+      "args": {
+        "Path": "src/components/Filter.tsx"
+      },
+      "dt_sec": 7
+    },
+    {
+      "tool": "edit_file",
+      "args": {
+        "Path": "src/components/Filter.tsx",
+        "Target": "rows.filter(row => row.enabled)",
+        "Replacement": "rows.filter(row => row.enabled && row.category === category)"
+      },
+      "dt_sec": 18
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "npx playwright test tests/filter.spec.ts"
+      },
+      "dt_sec": 18
+    },
+    {
+      "tool": "run_command",
+      "args": {
+        "CommandLine": "npx playwright test tests/navigation.spec.ts tests/filter.spec.ts"
+      },
+      "dt_sec": 36,
+      "visible_after": "Both browser specs pass after the accessibility and filter fixes."
+    }
+  ]
+}
