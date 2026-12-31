@@ -9,6 +9,8 @@ Hook subcommands (strict camelCase protojson on stdout, always exit 0):
 CLI helper subcommands:
   - status [--conv <id>]
   - reset [--conv <id>]
+  - doctor [--json] [--log-dir <path>] [--settings-path <path>]
+           [--plugins-dir <path>] [--plugin-root <path>]
   - report [--json] [--since-hours <hours>] [--mode <shadow|enforce>] [--conv <id>]
 """
 
@@ -20,7 +22,7 @@ import time
 # Fast path: exit immediately when watchdog is explicitly disabled.
 if (
     len(sys.argv) > 1
-    and sys.argv[1].strip().lower() not in {"status", "reset", "report"}
+    and sys.argv[1].strip().lower() not in {"status", "reset", "report", "doctor"}
     and os.environ.get("AGY_ANTI_DRIFT_OFF", "").strip().lower() in {"1", "true", "yes"}
 ):
     sys.stdout.write("{}\n")
@@ -1019,6 +1021,210 @@ def cmd_report(argv, state_dir, now):
     sys.stdout.write("\n".join(lines) + "\n")
     return 0
 
+
+def cmd_doctor(argv, state_dir, mode, now):
+    """Report offline installation diagnostics without running configured commands."""
+    import argparse
+    import tempfile
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(prog="watchdog.py doctor", exit_on_error=False)
+    parser.add_argument("--json", action="store_true")
+    home = Path(os.path.expanduser("~"))
+    agy_dir = home / ".gemini" / "antigravity-cli"
+    parser.add_argument("--log-dir", default=(
+        os.environ.get("AGY_ANTI_DRIFT_LOG_DIR", "").strip() or str(agy_dir / "log")
+    ))
+    parser.add_argument("--settings-path", default=str(agy_dir / "settings.json"))
+    parser.add_argument("--plugins-dir", default=str(home / ".gemini" / "config" / "plugins"))
+    parser.add_argument("--plugin-root", default=str(Path(__file__).resolve().parent.parent))
+    try:
+        args = parser.parse_args(argv)
+    except (argparse.ArgumentError, SystemExit):
+        return 0
+
+    def path(value):
+        return Path(os.path.expanduser(value))
+
+    def readable_file(file):
+        # Never read a pipe or device in place of a log or telemetry file.
+        try:
+            if not file.is_file():
+                return False
+            with file.open("rb"):
+                return True
+        except OSError:
+            return False
+
+    def read_object(file):
+        # Configuration is normally small. Bound reads and report only a fixed
+        # reason, not exception text (which could include local paths or contents).
+        limit = 4 * 1024 * 1024
+        try:
+            if not file.is_file():
+                return None, "missing or not a regular file"
+            with file.open("rb") as fh:
+                raw = fh.read(limit + 1)
+            if len(raw) > limit:
+                return None, "exceeds 4 MiB diagnostic limit"
+            value = json.loads(raw.decode("utf-8"))
+        except (OSError, ValueError, RecursionError):
+            return None, "unreadable or invalid JSON"
+        if not isinstance(value, dict):
+            return None, "expected a JSON object"
+        return value, None
+
+    checks = []
+
+    def add(name, status, detail, hint=""):
+        checks.append({"name": name, "status": status, "detail": detail, "hint": hint})
+
+    disabled = is_disabled()
+    runtime_detail = (
+        f"Python {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}; "
+        f"mode={mode}; thresholds={json.dumps(get_thresholds(), sort_keys=True)}"
+    )
+    if disabled:
+        runtime_detail += "; watchdog disabled"
+    if sys.version_info < (3, 10):
+        add("runtime_and_env", "error", runtime_detail, "Use Python 3.10 or newer.")
+    elif disabled:
+        add("runtime_and_env", "warn", runtime_detail,
+            "Unset AGY_ANTI_DRIFT_OFF to enable the watchdog hooks.")
+    else:
+        add("runtime_and_env", "ok", runtime_detail)
+
+    # Test writability with an automatically removed temporary file. Do not create
+    # missing directories, rewrite session data, or inspect conversation contents.
+    state = path(state_dir)
+    state_errors = []
+    state_detail = []
+    try:
+        with tempfile.TemporaryFile(dir=state):
+            pass
+        state_detail.append("State directory writable")
+    except OSError:
+        state_errors.append("State directory missing or not writable")
+    try:
+        session_count = sum(
+            p.is_file() for p in (state / "sessions").iterdir() if p.suffix == ".json"
+        )
+    except FileNotFoundError:
+        session_count = 0
+    except OSError:
+        session_count = None
+        state_errors.append("Sessions directory unreadable")
+    if session_count is not None:
+        state_detail.append(f"{session_count} active session JSON file(s)")
+    ledger = Path(telemetry_path(state_dir))
+    try:
+        ledger.stat()
+    except FileNotFoundError:
+        state_detail.append("Telemetry not created yet")
+    except OSError:
+        state_errors.append("Telemetry unreadable")
+    else:
+        if readable_file(ledger):
+            state_detail.append("Telemetry readable")
+        else:
+            state_errors.append("Telemetry unreadable")
+    add("state_dir", "error" if state_errors else "ok",
+        "; ".join(state_errors + state_detail),
+        "Check AGY_ANTI_DRIFT_STATE_DIR / PLUGIN_DATA and permissions." if state_errors else "")
+
+    plugin_root = path(args.plugin_root)
+    manifest_errors = []
+    for name in ("plugin.json", "hooks.json"):
+        _, problem = read_object(plugin_root / name)
+        if problem:
+            manifest_errors.append(f"{name}: {problem}")
+    for name in ("watchdog.py", "statusline.py"):
+        if not readable_file(plugin_root / "scripts" / name):
+            manifest_errors.append(f"scripts/{name} missing or unreadable")
+    add("plugin_manifest_and_hooks", "error" if manifest_errors else "ok",
+        "; ".join(manifest_errors) if manifest_errors else "Manifests and scripts present",
+        "Reinstall the complete plugin bundle or check --plugin-root." if manifest_errors else "")
+
+    statusline_warnings = []
+    readable_logs = 0
+    try:
+        for entry in path(args.log_dir).iterdir():
+            if entry.name.startswith("cli-") and entry.name.endswith(".log"):
+                readable_logs += readable_file(entry)
+    except OSError:
+        pass
+    if not readable_logs:
+        statusline_warnings.append("No readable cli-*.log files")
+    settings, problem = read_object(path(args.settings_path))
+    if problem:
+        statusline_warnings.append(f"settings.json: {problem}")
+        settings = {}
+    wiring = settings.get("statusLine")
+    command = wiring.get("command") if isinstance(wiring, dict) else None
+    if not isinstance(command, str) or not re.search(
+        r"(?<![\w.-])statusline\.py(?![\w.-])", command
+    ):
+        statusline_warnings.append("statusLine not wired to statusline.py")
+    add("statusline_and_logs", "warn" if statusline_warnings else "ok",
+        "; ".join(statusline_warnings) if statusline_warnings else
+        f"{readable_logs} readable cli-*.log file(s); statusLine wired",
+        "Check the log directory and statusLine command in settings.json." if statusline_warnings else "")
+
+    # AGY allows hook groups at the root of hooks.json. Only report event names
+    # and sanitized plugin names: never print a sibling's command or settings.
+    potentially_overlapping = {"PreInvocation", "PreToolUse", "PostToolUse"}
+    collisions = []
+    try:
+        siblings = sorted(path(args.plugins_dir).iterdir())
+    except OSError:
+        siblings = []
+        collisions.append("Plugins directory missing or unreadable")
+    try:
+        own_root = plugin_root.resolve()
+    except (OSError, RuntimeError):
+        own_root = plugin_root
+    for sibling in siblings:
+        if sibling.name == "agy-anti-drift":
+            continue
+        label = re.sub(r"[^A-Za-z0-9._-]", "_", sibling.name)[:128]
+        try:
+            if not sibling.is_dir() or sibling.resolve() == own_root:
+                continue
+            hook_file = sibling / "hooks.json"
+            if not hook_file.exists():
+                continue
+            hooks, problem = read_object(hook_file)
+            if problem:
+                collisions.append(f"{label}: hooks.json {problem}")
+                continue
+            groups = [hooks, *(v for v in hooks.values() if isinstance(v, dict))]
+            events = sorted({event for group in groups for event in potentially_overlapping
+                             if isinstance(group.get(event), list) and group[event]})
+            if events:
+                collisions.append(f"{label}: {', '.join(events)}")
+        except (OSError, RuntimeError, ValueError):
+            collisions.append(f"{label}: hooks.json unreadable or invalid")
+    add("plugin_collisions", "warn" if collisions else "ok",
+        "; ".join(collisions) if collisions else "No overlapping hook events found",
+        "Review sibling hook ordering and potential turn-0 conflicts." if collisions else "")
+
+    summary = {status: sum(check["status"] == status for check in checks)
+               for status in ("ok", "warn", "error")}
+    status = "error" if summary["error"] else "warn" if summary["warn"] else "ok"
+    if args.json:
+        sys.stdout.write(json.dumps(
+            {"status": status, "summary": summary, "checks": checks}, indent=2
+        ) + "\n")
+    else:
+        lines = [f"Watchdog doctor: {status.upper()}"]
+        for check in checks:
+            lines.append(f"[{check['status'].upper()}] {check['name']}: {check['detail']}")
+            if check["hint"]:
+                lines.append(f"  Hint: {check['hint']}")
+        sys.stdout.write("\n".join(lines) + "\n")
+    return 0
+
+
 def _read_stdin_json():
     raw = sys.stdin.read()
     if not raw or not raw.strip():
@@ -1045,6 +1251,8 @@ def main():
 
         if subcmd == "report":
             return cmd_report(sys.argv[2:], state_dir, now)
+        if subcmd == "doctor":
+            return cmd_doctor(sys.argv[2:], state_dir, mode, now)
 
         if is_disabled():
             sys.stdout.write("{}\n")

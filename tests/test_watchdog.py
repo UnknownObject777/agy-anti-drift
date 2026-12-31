@@ -977,6 +977,181 @@ class TestModesAndCliHelpers(WatchdogTestBase):
         self.assertEqual(report["total_events"], 4)
 
 
+class TestDoctor(WatchdogTestBase):
+    """Doctor reports offline installation health without modifying state."""
+
+    def setUp(self):
+        super().setUp()
+        self.plugins_dir = self.tmp_path / "plugins"
+        self.plugin_root = self.plugins_dir / "agy-anti-drift"
+        scripts = self.plugin_root / "scripts"
+        scripts.mkdir(parents=True)
+        for name in ("plugin.json", "hooks.json"):
+            (self.plugin_root / name).write_bytes((REPO_ROOT / name).read_bytes())
+        for name in ("watchdog.py", "statusline.py"):
+            (scripts / name).touch()
+        self.log_dir = self.tmp_path / "logs"
+        self.log_dir.mkdir()
+        (self.log_dir / "cli-1.log").write_text("synthetic log content", encoding="utf-8")
+        self.settings_path = self.tmp_path / "settings.json"
+        self.settings_path.write_text(json.dumps({
+            "statusLine": {"command": "python3 scripts/statusline.py"},
+            "privateSetting": "synthetic secret marker",
+        }), encoding="utf-8")
+
+    def doctor(self, *, env_extra=None, as_json=True, explicit_log_dir=True):
+        argv = [sys.executable, str(WATCHDOG_SCRIPT), "doctor",
+                "--settings-path", str(self.settings_path), "--plugins-dir", str(self.plugins_dir),
+                "--plugin-root", str(self.plugin_root)]
+        if explicit_log_dir:
+            argv += ["--log-dir", str(self.log_dir)]
+        if as_json:
+            argv.append("--json")
+        proc = subprocess.run(argv, capture_output=True, text=True,
+                              env=self.base_env(env_extra), timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        self.assertNotIn("synthetic secret marker", proc.stdout)
+        self.assertNotIn("synthetic log content", proc.stdout)
+        self.assertNotIn(str(self.tmp_path), proc.stdout)
+        return json.loads(proc.stdout) if as_json else proc.stdout
+
+    def check_map(self, report):
+        self.assertEqual(set(report), {"status", "summary", "checks"})
+        self.assertIn(report["status"], {"ok", "warn", "error"})
+        self.assertEqual(len(report["checks"]), 5)
+        self.assertEqual(set(report["summary"]), {"ok", "warn", "error"})
+        self.assertEqual(sum(report["summary"].values()), 5)
+        for check in report["checks"]:
+            self.assertEqual(set(check), {"name", "status", "detail", "hint"})
+            self.assertIn(check["status"], {"ok", "warn", "error"})
+        checks = {c["name"]: c for c in report["checks"]}
+        self.assertEqual(set(checks), {
+            "runtime_and_env", "state_dir", "plugin_manifest_and_hooks",
+            "statusline_and_logs", "plugin_collisions",
+        })
+        return checks
+
+    def test_doctor_healthy_and_non_destructive(self):
+        sessions = self.state_dir / "sessions"
+        sessions.mkdir()
+        (sessions / "sample.json").write_text("{}", encoding="utf-8")
+        ledger = self.state_dir / "watchdog_telemetry.jsonl"
+        ledger.write_text("synthetic ledger", encoding="utf-8")
+        before = {p.relative_to(self.state_dir): p.read_bytes()
+                  for p in self.state_dir.rglob("*") if p.is_file()}
+        report = self.doctor()
+        checks = self.check_map(report)
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual(report["summary"], {"ok": 5, "warn": 0, "error": 0})
+        self.assertIn("1 active session", checks["state_dir"]["detail"])
+        self.assertIn("soft_tools", checks["runtime_and_env"]["detail"])
+        self.assertEqual(before, {p.relative_to(self.state_dir): p.read_bytes()
+                                  for p in self.state_dir.rglob("*") if p.is_file()})
+        self.assertNotIn("synthetic ledger", str(report))
+        self.assertIn("[OK]", self.doctor(as_json=False))
+
+    def test_doctor_disabled_and_thresholds(self):
+        report = self.doctor(env_extra={"AGY_ANTI_DRIFT_OFF": "1",
+                                        "AGY_ANTI_DRIFT_MODE": "shadow",
+                                        "AGY_DRIFT_SOFT_TOOLS": "12"})
+        runtime = self.check_map(report)["runtime_and_env"]
+        self.assertEqual(report["status"], "warn")
+        self.assertEqual(runtime["status"], "warn")
+        self.assertIn("shadow", runtime["detail"])
+        self.assertIn("12", runtime["detail"])
+        self.assertIn("AGY_ANTI_DRIFT_OFF", runtime["hint"])
+        self.assertEqual(list(self.state_dir.iterdir()), [])
+
+    def test_doctor_missing_or_bad_statusline_and_logs(self):
+        existing_log_dir = self.log_dir
+        self.log_dir = self.tmp_path / "missing_logs"
+        self.settings_path.unlink()
+        report = self.doctor()
+        item = self.check_map(report)["statusline_and_logs"]
+        self.assertEqual(item["status"], "warn")
+        self.assertTrue(item["hint"])
+        self.assertIn("statusLine", item["detail"])
+        self.log_dir = existing_log_dir
+        for raw in ("{broken", "[]", '{"statusLine":{"command":"notstatusline.py"}}'):
+            with self.subTest(settings=raw):
+                self.settings_path.write_text(raw, encoding="utf-8")
+                item = self.check_map(self.doctor())["statusline_and_logs"]
+                self.assertEqual(item["status"], "warn")
+                self.assertTrue(item["hint"])
+                self.assertIn("statusLine", item["detail"])
+                self.assertNotIn("No readable", item["detail"])
+        self.assertIn("[WARN]", self.doctor(as_json=False))
+
+    def test_doctor_oversized_config_warns_without_printing_contents(self):
+        self.settings_path.write_text(json.dumps({
+            "statusLine": {"command": "python3 scripts/statusline.py"},
+            "padding": "x" * (4 * 1024 * 1024),
+        }), encoding="utf-8")
+        item = self.check_map(self.doctor())["statusline_and_logs"]
+        self.assertEqual(item["status"], "warn")
+        self.assertIn("4 MiB", item["detail"])
+        self.assertTrue(item["hint"])
+        self.assertNotIn("xxxx", item["detail"])
+
+    def test_doctor_log_dir_precedence(self):
+        env = {"AGY_ANTI_DRIFT_LOG_DIR": str(self.tmp_path / "missing_logs")}
+        self.assertEqual(self.check_map(self.doctor(env_extra=env))["statusline_and_logs"]["status"], "ok")
+        implicit = self.doctor(env_extra=env, explicit_log_dir=False)
+        self.assertEqual(self.check_map(implicit)["statusline_and_logs"]["status"], "warn")
+        env["AGY_ANTI_DRIFT_LOG_DIR"] = str(self.log_dir)
+        self.assertEqual(self.doctor(env_extra=env, explicit_log_dir=False)["status"], "ok")
+
+    def test_doctor_detects_collision_and_skips_self(self):
+        other = self.plugins_dir / "other-plugin"
+        other.mkdir()
+        (other / "hooks.json").write_text(json.dumps({
+            "group": {"PreInvocation": [{"command": "synthetic secret marker"}],
+                      "PreToolUse": [{"matcher": "*", "hooks": []}]},
+        }), encoding="utf-8")
+        unrelated = self.plugins_dir / "unrelated-plugin"
+        unrelated.mkdir()
+        (unrelated / "hooks.json").write_text(json.dumps({
+            "group": {"Stop": [{"command": "ignored"}]},
+        }), encoding="utf-8")
+        item = self.check_map(self.doctor())["plugin_collisions"]
+        self.assertEqual(item["status"], "warn")
+        self.assertIn("other-plugin", item["detail"])
+        self.assertIn("PreInvocation", item["detail"])
+        self.assertIn("PreToolUse", item["detail"])
+        self.assertNotIn("agy-anti-drift", item["detail"])
+        self.assertNotIn("unrelated-plugin", item["detail"])
+        self.assertTrue(item["hint"])
+
+    def test_doctor_missing_state_and_broken_manifest(self):
+        self.state_dir.rmdir()
+        (self.plugin_root / "plugin.json").write_text("{broken", encoding="utf-8")
+        (self.plugin_root / "hooks.json").write_text("[]", encoding="utf-8")
+        (self.plugin_root / "scripts" / "statusline.py").unlink()
+        report = self.doctor()
+        checks = self.check_map(report)
+        self.assertEqual(report["status"], "error")
+        self.assertEqual(checks["state_dir"]["status"], "error")
+        self.assertEqual(checks["plugin_manifest_and_hooks"]["status"], "error")
+        self.assertIn("plugin.json", checks["plugin_manifest_and_hooks"]["detail"])
+        self.assertIn("hooks.json", checks["plugin_manifest_and_hooks"]["detail"])
+        self.assertIn("statusline.py", checks["plugin_manifest_and_hooks"]["detail"])
+        self.assertFalse(self.state_dir.exists())
+        self.assertIn("[ERROR]", self.doctor(as_json=False))
+
+    def test_doctor_unreadable_ledger_and_bad_sibling_hooks(self):
+        (self.state_dir / "watchdog_telemetry.jsonl").mkdir()
+        broken = self.plugins_dir / "broken-plugin"
+        broken.mkdir()
+        (broken / "hooks.json").write_text("{bad", encoding="utf-8")
+        report = self.doctor()
+        checks = self.check_map(report)
+        self.assertNotEqual(checks["state_dir"]["status"], "ok")
+        self.assertEqual(checks["plugin_collisions"]["status"], "warn")
+        self.assertIn("broken-plugin", checks["plugin_collisions"]["detail"])
+
+
+
 class TestStatusline(WatchdogTestBase):
     """Tests for scripts/statusline.py with synthetic cli-*.log and stdin JSON."""
 
