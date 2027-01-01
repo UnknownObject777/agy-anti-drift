@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -996,6 +997,111 @@ class TestStatusline(WatchdogTestBase):
             env=env,
             timeout=10,
         )
+
+    def test_osc94_is_opt_in_and_leaves_the_status_text_alone(self) -> None:
+        log = self.tmp_path / "cli-test.log"
+        log.write_text("streamGenerateContent attempt 3 failed: EOF\n", encoding="utf-8")
+        env = {"AGY_ANTI_DRIFT_LOG_DIR": str(self.tmp_path)}
+        line = "anti-drift: ⚠ EOF retry #3\n"
+        plain = self._run_statusline("{}", self.tmp_path, env)
+        self.assertEqual((plain.returncode, plain.stdout, plain.stderr), (0, line, ""))
+
+        env["AGY_ANTI_DRIFT_OSC94"] = "1"
+        for text, code in [
+            ("streamGenerateContent attempt 3 failed: EOF", "2;100"),
+            ("stream reading error: EOF\nstream reading error: EOF", "2;100"),
+            ("context deadline exceeded", "2;100"),
+            ("stream reading error: EOF", "3;0"),
+            ("healthy", "0;0"),
+        ]:
+            with self.subTest(text=text):
+                log.write_text(text, encoding="utf-8")
+                proc = self._run_statusline("{}", self.tmp_path, env)
+                self.assertEqual(proc.returncode, 0)
+                self.assertEqual(proc.stderr, f"\x1b]9;4;{code}\x07")
+                self.assertNotIn("\x1b", proc.stdout)
+                if "attempt 3" in text:
+                    self.assertEqual(proc.stdout, line)
+
+        env["AGY_ANTI_DRIFT_OSC94_TARGET"] = "stdout"
+        proc = self._run_statusline("{}", self.tmp_path, env)
+        self.assertEqual(proc.stdout, "\x1b]9;4;0;0\x07anti-drift: ok (0 tools)\n")
+        self.assertEqual(proc.stderr, "")
+
+    def test_osc94_silence_and_active_block(self) -> None:
+        env = {"AGY_ANTI_DRIFT_OSC94": "1"}
+        session = self.state_dir / "sessions" / "test.json"
+        session.parent.mkdir()
+        payload = json.dumps({"session_id": "test"})
+        for state, code in [
+            ({"tools_since_visible": 2, "last_visible_ts": time.time() - 90}, "3;0"),
+            ({"hard_trips": 1, "consecutive_err_count": 1}, "2;100"),
+            ({"hard_trips": 1, "consecutive_err_count": 0}, "0;0"),
+        ]:
+            with self.subTest(state=state):
+                session.write_text(json.dumps(state), encoding="utf-8")
+                proc = self._run_statusline(payload, self.tmp_path, env)
+                self.assertEqual(proc.stderr, f"\x1b]9;4;{code}\x07")
+
+    def test_statusline_alert_threshold_and_persistent_cooldown(self) -> None:
+        marker = self.tmp_path / "hits"
+        notifier = self.tmp_path / "test notifier.py"
+        notifier.write_text(
+            "import sys\nfrom pathlib import Path\n"
+            "assert len(sys.argv) == 1\n"
+            "print('discard me')\n"
+            "with Path(__file__).with_name('hits').open('a') as f: f.write('!')\n",
+            encoding="utf-8",
+        )
+        log = self.tmp_path / "cli-test.log"
+        log.write_text("streamGenerateContent attempt 3 failed: EOF", encoding="utf-8")
+        env = {
+            "AGY_ANTI_DRIFT_LOG_DIR": str(self.tmp_path),
+            "AGY_ANTI_DRIFT_NOTIFY_CMD": shlex.join([sys.executable, str(notifier)]),
+            "AGY_ANTI_DRIFT_NOTIFY_COOLDOWN_SEC": "300",
+        }
+        self._run_statusline("{}", self.tmp_path, env)
+        self.assertFalse(marker.exists())
+        env["AGY_ANTI_DRIFT_NOTIFY"] = "1"
+        env["AGY_ANTI_DRIFT_NOTIFY_EOF_ATTEMPT"] = "4"
+        self._run_statusline("{}", self.tmp_path, env)
+        self.assertFalse(marker.exists())
+
+        env["AGY_ANTI_DRIFT_NOTIFY_EOF_ATTEMPT"] = "3"
+        for _ in range(2):
+            proc = self._run_statusline("{}", self.tmp_path, env)
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(proc.stdout, "anti-drift: ⚠ EOF retry #3\n")
+            self.assertEqual(proc.stderr, "")
+        self.assertEqual(marker.read_text(), "!")
+        stamp = self.state_dir / "statusline_notify.json"
+        self.assertGreater(json.loads(stamp.read_text())["last_notified"], 0)
+        stamp.write_text('{"last_notified": 1}', encoding="utf-8")
+        log.write_text("DEADLINE_EXCEEDED", encoding="utf-8")
+        self._run_statusline("{}", self.tmp_path, env)
+        self.assertEqual(marker.read_text(), "!!")
+        stamp.write_text("not JSON", encoding="utf-8")
+        log.write_text("stream reading error: EOF\n" * 3, encoding="utf-8")
+        self._run_statusline("{}", self.tmp_path, env)
+        self.assertEqual(marker.read_text(), "!!!")
+
+    def test_statusline_notifier_failures_do_not_change_text(self) -> None:
+        (self.tmp_path / "cli-test.log").write_text("DEADLINE_EXCEEDED", encoding="utf-8")
+        for command in [
+            [str(self.tmp_path / "missing")],
+            [sys.executable, "-c", "raise SystemExit(1)"],
+            [sys.executable, "-c", "import time; time.sleep(20)"],
+        ]:
+            with self.subTest(command=command):
+                env = {
+                    "AGY_ANTI_DRIFT_LOG_DIR": str(self.tmp_path),
+                    "AGY_ANTI_DRIFT_NOTIFY": "1",
+                    "AGY_ANTI_DRIFT_NOTIFY_CMD": shlex.join(command),
+                }
+                proc = self._run_statusline("{}", self.tmp_path, env)
+                self.assertEqual(proc.returncode, 0)
+                self.assertEqual(proc.stdout, "anti-drift: ⚠ DEADLINE_EXCEEDED\n")
+                self.assertEqual(proc.stderr, "")
 
     def test_statusline_warns_on_recent_eof_retry_and_deadline_exceeded(self) -> None:
         fake_home = self.tmp_path / "fake_home"

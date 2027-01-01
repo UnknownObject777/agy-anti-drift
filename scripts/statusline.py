@@ -225,6 +225,100 @@ def inspect_latest_cli_log(log_dir, now, window_sec):
     return stats
 
 
+def _silent_warning(tools, silent_sec, soft_silent_sec, soft_tools):
+    return tools >= 2 and (silent_sec >= min(60.0, soft_silent_sec) or tools >= soft_tools)
+
+
+def format_osc94(state, progress=0):
+    return f"\x1b]9;4;{state};{progress}\x07"
+
+
+def select_osc94_state(log_stats, session, silent_sec, soft_silent_sec, soft_tools):
+    blocked = int(session.get("hard_trips", 0)) > 0 and int(session.get("consecutive_err_count", 0)) > 0
+    if blocked or log_stats["deadline_count"] or max(log_stats["max_attempt"], log_stats["eof_count"]) >= 2:
+        return 2, 100
+    tools = int(session.get("tools_since_visible", 0))
+    if log_stats["eof_count"] or _silent_warning(tools, silent_sec, soft_silent_sec, soft_tools):
+        return 3, 0
+    return 0, 0
+
+
+def _emit_osc94(sequence):
+    target = os.environ.get("AGY_ANTI_DRIFT_OSC94_TARGET", "stderr").strip().lower()
+    if target == "tty":
+        fd = os.open("/dev/tty", os.O_WRONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, "w", encoding="ascii") as tty:
+            tty.write(sequence)
+    elif target == "stdout":
+        sys.stdout.write(sequence)
+    else:
+        sys.stderr.write(sequence)
+
+
+def _notifier_command():
+    import shlex
+    import shutil
+
+    override = os.environ.get("AGY_ANTI_DRIFT_NOTIFY_CMD", "").strip()
+    if override:
+        return shlex.split(override)
+
+    # Keep session IDs, paths and raw log text out of notifications.
+    message = "Repeated retries or a deadline exceeded. Check the status line."
+    if sys.platform == "darwin" and shutil.which("osascript"):
+        return ["osascript", "-e", f'display notification "{message}" with title "AGY anti-drift"']
+    if sys.platform.startswith("linux") and shutil.which("notify-send"):
+        return ["notify-send", "AGY anti-drift", message]
+    return []
+
+
+def _maybe_notify(log_stats, state_dir, now):
+    threshold = _env_int("AGY_ANTI_DRIFT_NOTIFY_EOF_ATTEMPT", 3)
+    if not log_stats["deadline_count"] and max(log_stats["max_attempt"], log_stats["eof_count"]) < threshold:
+        return
+
+    import subprocess
+    import tempfile
+
+    cooldown = _env_float("AGY_ANTI_DRIFT_NOTIFY_COOLDOWN_SEC", 300.0)
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    path = os.path.join(state_dir, "statusline_notify.json")
+    # Lock a stable file, not the timestamp file that atomic replacement swaps out.
+    with open(path + ".lock", "ab") as lock:
+        if os.name == "posix":
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        elif os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+
+        try:
+            with open(path, encoding="utf-8") as fh:
+                last = float(json.load(fh)["last_notified"])
+            if 0 <= now - last < cooldown:
+                return
+        except (FileNotFoundError, KeyError, TypeError, ValueError):
+            pass
+
+        command = _notifier_command()
+        if not command:
+            return
+        subprocess.run(
+            command, check=True, timeout=2, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        fd, tmp = tempfile.mkstemp(dir=state_dir, prefix=".notify-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"last_notified": now}, fh)
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+
+
 def render_statusline(payload, now):
     if os.environ.get("AGY_ANTI_DRIFT_OFF", "").strip().lower() in {"1", "true", "yes"}:
         return "anti-drift: off"
@@ -268,7 +362,7 @@ def render_statusline(payload, now):
     if consec_errs >= 2:
         alerts.append(f"errs:{consec_errs}")
 
-    if tools_since_visible >= 2 and (silent_sec >= min(60.0, soft_silent_sec) or tools_since_visible >= soft_tools):
+    if _silent_warning(tools_since_visible, silent_sec, soft_silent_sec, soft_tools):
         alerts.append(f"silent {format_duration(silent_sec)}")
 
     ctx = payload.get("context_window")
@@ -305,6 +399,19 @@ def render_statusline(payload, now):
     term_width = payload.get("terminal_width")
     if isinstance(term_width, int) and term_width > 20 and len(line) > term_width:
         line = line[: term_width - 1] + "…"
+
+    # Each optional output can fail independently of the normal status text.
+    if os.environ.get("AGY_ANTI_DRIFT_OSC94") == "1":
+        try:
+            state = select_osc94_state(log_stats, session, silent_sec, soft_silent_sec, soft_tools)
+            _emit_osc94(format_osc94(*state))
+        except Exception:
+            pass
+    if os.environ.get("AGY_ANTI_DRIFT_NOTIFY") == "1":
+        try:
+            _maybe_notify(log_stats, state_dir, now)
+        except Exception:
+            pass
     return line
 
 
